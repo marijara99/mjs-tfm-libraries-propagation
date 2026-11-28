@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Library propagation</title>
+  <link rel="stylesheet" href="styles.css">
+  <script src="config.js"></script>
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <span class="logo">↑</span>
+    <span>Library propagation</span>
+  </header>
+
+  <main>
+    <section id="login" class="card login" hidden>
+      <h1 id="login-title">Sign in</h1>
+      <form id="login-form">
+        <fieldset id="credentials">
+          <label>Username <input name="username" autocomplete="username" required></label>
+          <label>Password <input name="password" type="password" autocomplete="current-password" required></label>
+        </fieldset>
+        <fieldset id="new-password" hidden disabled>
+          <p class="hint">This is your first sign-in. Choose a new password with at least 8 characters, including upper and lower case letters, a number and a symbol.</p>
+          <label>New password <input name="newPassword" type="password" autocomplete="new-password" required></label>
+          <label>Repeat the new password <input name="repeatPassword" type="password" autocomplete="new-password" required></label>
+        </fieldset>
+        <button id="login-submit" type="submit" class="primary">Sign in</button>
+        <p id="login-error" class="error" hidden></p>
+      </form>
+    </section>
+
+    <section id="dashboard" hidden>
+      <div class="heading">
+        <div>
+          <h1>Versions by service</h1>
+          <p id="summary" class="summary"></p>
+        </div>
+        <button id="propagate" class="primary" disabled>Propagate</button>
+      </div>
+      <div id="notice" class="notice" hidden></div>
+      <div class="card table-wrap">
+        <table id="matrix"></table>
+      </div>
+      <p class="legend">Select the updates you want to propagate. Each service gets one PR with all its selected libraries.</p>
+    </section>
+  </main>
+</body>
+</html>

@@ -1,0 +1,28 @@
+# Terraform
+**/.terraform/*
+*.tfstate
+*.tfstate.*
+*.tfplan
+crash.log
+crash.*.log
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+.terraformrc
+terraform.rc
+
+# Lambda packages built by archive_file
+*.zip
+
+# secrets
+secrets.tfvars
+secrets.auto.tfvars
+
+# IDE / SO
+.DS_Store
+Thumbs.db
+
+##Others
+LEARNINGS.md
+PLANNING.md

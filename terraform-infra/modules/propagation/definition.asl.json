@@ -1,0 +1,185 @@
+{
+  "Comment": "Propagates library versions: one PR per service, waits for its deployment, and reverts and asks for review if it fails",
+  "QueryLanguage": "JSONata",
+  "StartAt": "Services",
+  "States": {
+    "Services": {
+      "Type": "Map",
+      "Items": "{% $append([], $each($states.input, function($libraries, $service) { {'service': $service, 'libraries': $libraries} })) %}",
+      "ItemProcessor": {
+        "ProcessorConfig": { "Mode": "INLINE" },
+        "StartAt": "OpenPR",
+        "States": {
+          "OpenPR": {
+            "Type": "Task",
+            "Resource": "arn:aws:states:::lambda:invoke",
+            "Arguments": {
+              "FunctionName": "${open_pr_function_arn}",
+              "Payload": {
+                "service": "{% $states.input.service %}",
+                "versions": "{% $merge($append([], $each($states.input.libraries, function($v, $k) { {$k: $v.to} }))) %}",
+                "title": "{% 'Update ' & $join($append([], $each($states.input.libraries, function($v, $k) { $k & ' to ' & $v.to })), ', ') %}"
+              }
+            },
+            "Assign": {
+              "service": "{% $states.input.service %}",
+              "libraries": "{% $states.input.libraries %}",
+              "pr_id": "{% $states.result.Payload.pullRequestId %}",
+              "revert_pr_id": 0,
+              "opened_at": "{% $states.context.State.EnteredTime %}",
+              "attempts": 0
+            },
+            "Catch": [{ "ErrorEquals": ["States.ALL"], "Assign": { "service": "{% $states.input.service %}", "error": "{% $states.errorOutput %}" }, "Next": "NotifyError" }],
+            "Next": "Wait"
+          },
+          "Wait": {
+            "Type": "Wait",
+            "Seconds": 60,
+            "Next": "CheckDeployment"
+          },
+          "CheckDeployment": {
+            "Type": "Task",
+            "Resource": "arn:aws:states:::aws-sdk:dynamodb:query",
+            "Arguments": {
+              "TableName": "${services_table_name}",
+              "KeyConditionExpression": "#service = :service AND #deployed_at >= :since",
+              "ExpressionAttributeNames": { "#service": "service", "#deployed_at": "deployed_at" },
+              "ExpressionAttributeValues": {
+                ":service": { "S": "{% $service %}" },
+                ":since": { "S": "{% $opened_at %}" }
+              },
+              "ScanIndexForward": false,
+              "Limit": 1
+            },
+            "Assign": {
+              "attempts": "{% $attempts + 1 %}",
+              "status": "{% $exists($states.result.Items[0]) ? $states.result.Items[0].status.S : 'WAITING' %}",
+              "reason": "{% $exists($states.result.Items[0].reason) ? $states.result.Items[0].reason.S : '' %}"
+            },
+            "Next": "Result"
+          },
+          "Result": {
+            "Type": "Choice",
+            "Choices": [
+              { "Condition": "{% $status = 'SUCCESSFUL' %}", "Next": "Done" },
+              { "Condition": "{% $status in ['FAILED', 'ROLLBACK_FAILED'] %}", "Next": "OpenRevertPR" },
+              { "Condition": "{% $attempts >= ${max_attempts} %}", "Next": "NotifyTimeout" }
+            ],
+            "Default": "Wait"
+          },
+          "Done": {
+            "Type": "Pass",
+            "Assign": { "outcome": "DONE" },
+            "Next": "SaveHistory"
+          },
+          "OpenRevertPR": {
+            "Type": "Task",
+            "Resource": "arn:aws:states:::lambda:invoke",
+            "Arguments": {
+              "FunctionName": "${open_pr_function_arn}",
+              "Payload": {
+                "service": "{% $service %}",
+                "versions": "{% $merge($append([], $each($libraries, function($v, $k) { {$k: $v.from} }))) %}",
+                "title": "{% 'Revert ' & $join($append([], $each($libraries, function($v, $k) { $k & ' to ' & $v.from })), ', ') %}"
+              }
+            },
+            "Assign": { "revert_pr_id": "{% $states.result.Payload.pullRequestId %}" },
+            "Catch": [{ "ErrorEquals": ["States.ALL"], "Assign": { "error": "{% $states.errorOutput %}" }, "Next": "NotifyError" }],
+            "Next": "EnsureReviewMap"
+          },
+          "EnsureReviewMap": {
+            "Type": "Task",
+            "Resource": "arn:aws:states:::dynamodb:updateItem",
+            "Arguments": {
+              "TableName": "${consumption_table_name}",
+              "Key": { "service": { "S": "{% $service %}" } },
+              "UpdateExpression": "SET review = if_not_exists(review, :empty)",
+              "ExpressionAttributeValues": { ":empty": { "M": {} } }
+            },
+            "Next": "MarkReview"
+          },
+          "MarkReview": {
+            "Type": "Map",
+            "Items": "{% $append([], $keys($libraries)) %}",
+            "ItemProcessor": {
+              "ProcessorConfig": { "Mode": "INLINE" },
+              "StartAt": "SetReview",
+              "States": {
+                "SetReview": {
+                  "Type": "Task",
+                  "Resource": "arn:aws:states:::dynamodb:updateItem",
+                  "Arguments": {
+                    "TableName": "${consumption_table_name}",
+                    "Key": { "service": { "S": "{% $service %}" } },
+                    "UpdateExpression": "SET review.#library = :review",
+                    "ExpressionAttributeNames": { "#library": "{% $states.input %}" },
+                    "ExpressionAttributeValues": {
+                      ":review": {
+                        "M": {
+                          "version": { "S": "{% $lookup($libraries, $states.input).to %}" },
+                          "reason": { "S": "{% $reason %}" }
+                        }
+                      }
+                    }
+                  },
+                  "End": true
+                }
+              }
+            },
+            "Next": "NotifyFailure"
+          },
+          "NotifyFailure": {
+            "Type": "Task",
+            "Resource": "arn:aws:states:::sns:publish",
+            "Arguments": {
+              "TopicArn": "${topic_arn}",
+              "Subject": "{% 'Propagation reverted in ' & $service & ': human review needed' %}",
+              "Message": "{% 'The deployment of ' & $service & ' with ' & $join($append([], $each($libraries, function($v, $k) { $k & ' ' & $v.to })), ', ') & ' failed: ' & $reason & '. ECS rolled it back, PR ' & $string($revert_pr_id) & ' reverts it (propagation PR ' & $string($pr_id) & '), and the pair stays under review until a person clears it.' %}"
+            },
+            "Assign": { "outcome": "REVERTED" },
+            "Next": "SaveHistory"
+          },
+          "NotifyTimeout": {
+            "Type": "Task",
+            "Resource": "arn:aws:states:::sns:publish",
+            "Arguments": {
+              "TopicArn": "${topic_arn}",
+              "Subject": "{% 'Propagation to ' & $service & ' timed out' %}",
+              "Message": "{% 'PR ' & $string($pr_id) & ' in ' & $service & ' has not produced a finished deployment after ${max_attempts} minutes. Check whether the PR or its pipelines are stuck.' %}"
+            },
+            "Assign": { "outcome": "TIMED_OUT" },
+            "Next": "SaveHistory"
+          },
+          "NotifyError": {
+            "Type": "Task",
+            "Resource": "arn:aws:states:::sns:publish",
+            "Arguments": {
+              "TopicArn": "${topic_arn}",
+              "Subject": "{% 'Propagation to ' & $service & ' could not open a PR' %}",
+              "Message": "{% $string($error) %}"
+            },
+            "End": true
+          },
+          "SaveHistory": {
+            "Type": "Task",
+            "Resource": "arn:aws:states:::dynamodb:putItem",
+            "Arguments": {
+              "TableName": "${propagations_table_name}",
+              "Item": {
+                "service": { "S": "{% $service %}" },
+                "created_at": { "S": "{% $opened_at %}" },
+                "libraries": { "M": "{% $merge($append([], $each($libraries, function($v, $k) { {$k: {'M': {'from': {'S': $v.from}, 'to': {'S': $v.to}}}} }))) %}" },
+                "pr_id": { "N": "{% $string($pr_id) %}" },
+                "revert_pr_id": { "N": "{% $string($revert_pr_id) %}" },
+                "status": { "S": "{% $outcome %}" },
+                "execution": { "S": "{% $states.context.Execution.Id %}" }
+              }
+            },
+            "End": true
+          }
+        }
+      },
+      "End": true
+    }
+  }
+}
